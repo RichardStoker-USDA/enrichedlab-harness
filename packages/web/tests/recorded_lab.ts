@@ -43,8 +43,8 @@ const http = createServer(async (req, res) => {
 	if (req.headers.host !== "127.0.0.1:"+port) { json({},403); return; }
 	if (!url.pathname.startsWith("/v1/")) { vite.middlewares(req,res); return; }
 	if (req.method === "GET") {
-		if (url.pathname === "/v1/runs") return json({runs:[run],next:null});
-		if (url.pathname === base) return json(run);
+		if (url.pathname === "/v1/runs") return json({runs:[{...run,events:log.length}],next:null});
+		if (url.pathname === base) return json({...run,events:log.length});
 		if (url.pathname === base+"/log") return json(log);
 		if (url.pathname === base+"/events") {
 			res.writeHead(200,{"Content-Type":"text/event-stream","Cache-Control":"no-store"});
@@ -53,7 +53,11 @@ const http = createServer(async (req, res) => {
 			listeners.add(res); res.on("close",()=>listeners.delete(res)); return;
 		}
 		const file=files.get(url.pathname);
-		if (file) {res.writeHead(200,{"Content-Type":"application/octet-stream","Content-Length":file.length});res.end(file);return;}
+		if (file) {
+			const digest = createHash("sha256").update(file).digest("base64");
+			res.writeHead(200,{"Content-Type":"application/octet-stream","Content-Length":file.length,"Repr-Digest":`sha-256=:${digest}:`});
+			res.end(file);return;
+		}
 	}
 	if (req.method === "POST" && req.headers.origin===origin && req.headers["content-type"]==="application/json") {
 		try {

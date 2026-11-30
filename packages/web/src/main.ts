@@ -3,10 +3,23 @@ import App from "./App.svelte";
 import "./styles/app.css";
 
 const root = document.getElementById("app")!;
-const runRoute = location.pathname.match(/^\/runs\/([A-Za-z0-9][A-Za-z0-9._-]{0,159})\/?$/);
+const runRoute = location.pathname.match(/^\/runs\/([^/]+)\/?$/);
 if (runRoute) {
-	const { default: RunView } = await import("./run/RunView.svelte");
-	mount(RunView, { target: root, props: { id: runRoute[1] } });
+	let decoded = "";
+	try {
+		decoded = decodeURIComponent(runRoute[1]!);
+	} catch {
+		decoded = "";
+	}
+	const { safeId } = await import("./run/contract.ts");
+	const parsed = safeId.safeParse(decoded);
+	if (parsed.success) {
+		const { default: RunView } = await import("./run/RunView.svelte");
+		mount(RunView, { target: root, props: { id: parsed.data } });
+	} else {
+		const { default: RunList } = await import("./run/RunList.svelte");
+		mount(RunList, { target: root });
+	}
 } else if (/^\/runs\/?$/.test(location.pathname)) {
 	const { default: RunList } = await import("./run/RunList.svelte");
 	mount(RunList, { target: root });

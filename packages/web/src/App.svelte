@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { onMount } from "svelte";
+	import { applyDocumentTheme } from "./lib/theme.ts";
 	import { lab } from "./lib/store.svelte.ts";
 	import { mac } from "./lib/places.ts";
 	import Rail from "./components/Rail.svelte";
@@ -92,9 +93,7 @@
 	}
 
 	$effect(() => {
-		const root = document.documentElement;
-		if (lab.ui.theme === "auto") root.removeAttribute("data-theme");
-		else root.setAttribute("data-theme", lab.ui.theme);
+		applyDocumentTheme(lab.ui.theme);
 		window.labDesktop?.setTheme?.(lab.ui.theme);
 	});
 

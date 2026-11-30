@@ -6,9 +6,16 @@ import type { AppSummary, BrowserFrame, BrowserInput, BrowserPageState, CanvasSu
 import { close as closeTab, emptyLayout, move, place, type Node, open as openTab, resize as resizeSplit, revive, sync, type Edge, type PaneKind, type Tab, uid, activate, groups } from "./layout.ts";
 import { computerName, placeOf, places, type Place } from "./places.ts";
 import { adoptCarried } from "./carried.ts";
+import { commitThemeClock, readEngineRecord, readFallbackRecord, readPendingRunTheme, readRejectedLegacyRunTs, readSavedTheme, reserveThemeClock, sameEngineRecord, sameFallbackRecord, saveEngineTheme } from "./theme.ts";
 import { rpc } from "./rpc.ts";
 
 const emptyPartial = (): Partial_ => ({ text: "", reasoning: "", tools: [], output: {} });
+
+function copyPrefKey(target: UiPrefs, key: keyof UiPrefs, source: Partial<UiPrefs>): void {
+	const map = target as unknown as Record<string, unknown>;
+	if (key in source && source[key] !== undefined) map[key] = source[key];
+	else delete map[key];
+}
 
 const store = {
 	get(key: string): string | null {
@@ -85,7 +92,23 @@ class Lab {
 	models = $state<ModelInfo[]>([]);
 	/** The model a new session gets when none is chosen. */
 	defaultModel = $state<string | undefined>();
-	ui = $state<UiPrefs>({ theme: "auto", showReasoning: true, permissions: "auto", reasoningSummaries: true });
+	ui = $state<UiPrefs>({ theme: readSavedTheme(), showReasoning: true, permissions: "auto", reasoningSummaries: true });
+	private confirmedUi: UiPrefs = { ...this.ui };
+	private themeClock = 0;
+	private themeEpoch = 0;
+	private reloadSeq = 0;
+	private activeUiLoads = 0;
+	private hasEngineUiBaseline = false;
+	private replayAfterUiLoad = false;
+	private themeReadSeq = 0;
+	private uiReadSeq = 0;
+	private keyWriteEpoch: Partial<Record<keyof UiPrefs, number>> = {};
+	private confirmedKeyEpoch: Partial<Record<keyof UiPrefs, number>> = {};
+	private activeKeyWrites: Partial<Record<keyof UiPrefs, number>> = {};
+	private activeThemeWrites = new Set<number>();
+	private confirmedTheme: UiPrefs["theme"] = this.ui.theme;
+	private confirmedThemeEpoch = 0;
+	private lastLostWriteTs = 0;
 	current = $state<string | undefined>();
 	summary = $state<SessionSummary | undefined>();
 	events = $state<SessionEvent[]>([]);
@@ -221,11 +244,317 @@ class Lab {
 		await this.route();
 	}
 
+	private applySnapshotNonTheme(
+		ui: UiPrefs,
+		readUiSeq: number,
+		readConfirmedKeys: Partial<Record<keyof UiPrefs, number>>,
+	): UiPrefs {
+		if (readUiSeq !== this.uiReadSeq) return this.ui;
+		const nextConfirmed: UiPrefs = { ...this.confirmedUi };
+		const merged: UiPrefs = { ...this.ui };
+		const keys = new Set<keyof UiPrefs>([
+			...(Object.keys(this.ui) as (keyof UiPrefs)[]),
+			...(Object.keys(this.confirmedUi) as (keyof UiPrefs)[]),
+			...(Object.keys(ui) as (keyof UiPrefs)[]),
+		]);
+		for (const key of keys) {
+			if (key === "theme") continue;
+			if ((readConfirmedKeys[key] ?? 0) !== (this.confirmedKeyEpoch[key] ?? 0)) continue;
+			copyPrefKey(nextConfirmed, key, ui);
+			if ((this.activeKeyWrites[key] ?? 0) === 0) copyPrefKey(merged, key, ui);
+		}
+		this.confirmedUi = nextConfirmed;
+		return merged;
+	}
+
+	private async replayPendingRunThemes(opts: {
+		engineSnapshot: UiPrefs;
+		currentTheme: UiPrefs["theme"];
+		myReloadSeq: number;
+		readConfirmedEpoch: number;
+		readSeq: number;
+		readUiSeq: number;
+		readConfirmedKeys: Partial<Record<keyof UiPrefs, number>>;
+		seenIds: Set<string>;
+	}): Promise<{
+		replayedAny: boolean;
+		engineSnapshot: UiPrefs;
+		currentTheme: UiPrefs["theme"];
+		readSeq: number;
+		readUiSeq: number;
+		current: boolean;
+	}> {
+		let { engineSnapshot, currentTheme, readSeq, readUiSeq } = opts;
+		const { myReloadSeq, readConfirmedEpoch, readConfirmedKeys, seenIds } = opts;
+		const isStillOwner = () =>
+			myReloadSeq === this.reloadSeq &&
+			readConfirmedEpoch === this.confirmedThemeEpoch &&
+			this.activeThemeWrites.size === 0;
+		const isCurrent = () => isStillOwner() && readSeq === this.themeReadSeq;
+		let replayedAny = false;
+		while (seenIds.size < 32) {
+			const pending = readPendingRunTheme(currentTheme);
+			if (!pending || seenIds.has(pending.id)) break;
+			seenIds.add(pending.id);
+			if (pending.theme === currentTheme) {
+				this.ui = { ...this.applySnapshotNonTheme(engineSnapshot, readUiSeq, readConfirmedKeys), theme: currentTheme };
+				this.confirmedTheme = currentTheme;
+				this.confirmedUi = { ...this.confirmedUi, theme: currentTheme };
+				this.themeClock = Math.max(this.themeClock, pending.ts);
+				const saved = await saveEngineTheme(currentTheme, pending.ts, { ack: pending.id });
+				replayedAny = true;
+				if (!isCurrent()) {
+					if (isStillOwner()) {
+						engineSnapshot = { ...this.confirmedUi };
+						currentTheme = this.confirmedTheme;
+						readSeq = this.themeReadSeq;
+						readUiSeq = this.uiReadSeq;
+						continue;
+					}
+					return { replayedAny, engineSnapshot, currentTheme, readSeq, readUiSeq, current: false };
+				}
+				if (!saved) break;
+				continue;
+			}
+			this.ui = { ...this.applySnapshotNonTheme(engineSnapshot, readUiSeq, readConfirmedKeys), theme: pending.theme };
+			const uiSeqBefore = this.uiReadSeq;
+			try {
+				const updated = await rpc.call("ui.set", { theme: pending.theme });
+				const stillSameReplayAndNoUserConfirm =
+					myReloadSeq === this.reloadSeq && readConfirmedEpoch === this.confirmedThemeEpoch;
+				if (stillSameReplayAndNoUserConfirm) {
+					if (this.uiReadSeq > uiSeqBefore) {
+						// Preserve the latest ui.updated broadcast (which may be newer than this RPC response).
+						engineSnapshot = { ...this.confirmedUi };
+						currentTheme = this.confirmedTheme;
+						readSeq = this.themeReadSeq;
+						readUiSeq = this.uiReadSeq;
+					} else {
+						engineSnapshot = updated;
+						currentTheme = updated.theme;
+						this.confirmedTheme = updated.theme;
+						this.confirmedUi = { ...this.confirmedUi, theme: updated.theme };
+					}
+				}
+				// Acknowledge only this exact pending record so any newer run choice written in flight stays pending.
+				this.themeClock = Math.max(this.themeClock, pending.ts);
+				const storageTheme = stillSameReplayAndNoUserConfirm ? currentTheme : updated.theme;
+				await saveEngineTheme(storageTheme, pending.ts, { ack: pending.id });
+				replayedAny = true;
+				if (!isCurrent()) {
+					if (isStillOwner()) {
+						engineSnapshot = { ...this.confirmedUi };
+						currentTheme = this.confirmedTheme;
+						readSeq = this.themeReadSeq;
+						readUiSeq = this.uiReadSeq;
+						continue;
+					}
+					return { replayedAny, engineSnapshot, currentTheme, readSeq, readUiSeq, current: false };
+				}
+				this.ui = { ...this.applySnapshotNonTheme(engineSnapshot, readUiSeq, readConfirmedKeys), theme: currentTheme };
+			} catch {
+				// The engine outcome is unknown (for example on disconnect); preserve the pending choice until a fresh ui.get.
+				this.hasEngineUiBaseline = false;
+				this.replayAfterUiLoad = false;
+				if (isCurrent()) {
+					this.ui = { ...this.applySnapshotNonTheme(engineSnapshot, readUiSeq, readConfirmedKeys), theme: currentTheme };
+					this.confirmedTheme = currentTheme;
+					this.confirmedUi = { ...this.confirmedUi, theme: currentTheme };
+				}
+				return { replayedAny, engineSnapshot, currentTheme, readSeq, readUiSeq, current: false };
+			}
+		}
+		return { replayedAny, engineSnapshot, currentTheme, readSeq, readUiSeq, current: isCurrent() };
+	}
+
+	private async resumePendingRunThemes(): Promise<void> {
+		if (!this.hasEngineUiBaseline || this.activeUiLoads > 0 || this.activeThemeWrites.size > 0) return;
+		this.activeUiLoads += 1;
+		try {
+			const myReloadSeq = ++this.reloadSeq;
+			const readConfirmedEpoch = this.confirmedThemeEpoch;
+			const readSeq = ++this.themeReadSeq;
+			const readUiSeq = ++this.uiReadSeq;
+			const readConfirmedKeys = { ...this.confirmedKeyEpoch };
+			let freshUi: UiPrefs;
+			try {
+				freshUi = await rpc.call("ui.get", {});
+			} catch {
+				this.hasEngineUiBaseline = false;
+				this.replayAfterUiLoad = false;
+				return;
+			}
+			this.hasEngineUiBaseline = true;
+			if (
+				myReloadSeq !== this.reloadSeq ||
+				readConfirmedEpoch !== this.confirmedThemeEpoch ||
+				readSeq !== this.themeReadSeq ||
+				this.activeThemeWrites.size > 0
+			) {
+				if (
+					myReloadSeq === this.reloadSeq &&
+					readUiSeq === this.uiReadSeq &&
+					readConfirmedEpoch === this.confirmedThemeEpoch &&
+					readSeq === this.themeReadSeq
+				) {
+					this.confirmedTheme = freshUi.theme;
+					this.confirmedUi = { ...this.confirmedUi, theme: freshUi.theme };
+				}
+				this.ui = this.applySnapshotNonTheme(freshUi, readUiSeq, readConfirmedKeys);
+				return;
+			}
+			this.applySnapshotNonTheme(freshUi, readUiSeq, readConfirmedKeys);
+			this.confirmedTheme = freshUi.theme;
+			this.confirmedUi = { ...this.confirmedUi, theme: freshUi.theme };
+			const seenIds = new Set<string>();
+			const res = await this.replayPendingRunThemes({
+				engineSnapshot: freshUi,
+				currentTheme: freshUi.theme,
+				myReloadSeq,
+				readConfirmedEpoch,
+				readSeq,
+				readUiSeq,
+				readConfirmedKeys,
+				seenIds,
+			});
+			if (!res.current) return;
+			this.ui = { ...this.applySnapshotNonTheme(res.engineSnapshot, res.readUiSeq, readConfirmedKeys), theme: res.currentTheme };
+			this.confirmedTheme = res.currentTheme;
+			this.confirmedUi = { ...this.confirmedUi, theme: res.currentTheme };
+			this.lastLostWriteTs = 0;
+			const remaining = readPendingRunTheme(res.currentTheme);
+			if (remaining && !seenIds.has(remaining.id)) {
+				queueMicrotask(() => void this.resumePendingRunThemes());
+			}
+		} finally {
+			this.activeUiLoads -= 1;
+			if (this.activeUiLoads === 0 && this.replayAfterUiLoad) {
+				this.replayAfterUiLoad = false;
+				if (this.hasEngineUiBaseline && this.activeThemeWrites.size === 0 && readPendingRunTheme()) {
+					void this.resumePendingRunThemes();
+				}
+			}
+		}
+	}
+
 	private async reload(): Promise<void> {
 		// Each part shows as it arrives: the theme and the history never wait on model discovery, and one failure
 		// doesn't hold back the rest.
+		const myReloadSeq = ++this.reloadSeq;
+		const readConfirmedEpoch = this.confirmedThemeEpoch;
+		let readSeq = ++this.themeReadSeq;
+		let readUiSeq = ++this.uiReadSeq;
+		const readConfirmedKeys = { ...this.confirmedKeyEpoch };
+		const engBeforeRead = readEngineRecord();
+		const fallbackBeforeRead = readFallbackRecord();
+		const readStartTs = reserveThemeClock(this.themeClock);
+		const isThemeReadCurrent = () =>
+			myReloadSeq === this.reloadSeq &&
+			readConfirmedEpoch === this.confirmedThemeEpoch &&
+			readSeq === this.themeReadSeq &&
+			this.activeThemeWrites.size === 0;
+		this.activeUiLoads += 1;
+		const uiLoad = rpc
+			.call("ui.get", {})
+			.then(async (ui) => {
+				this.hasEngineUiBaseline = true;
+				const engNow = readEngineRecord();
+				const fallbackNow = engNow ? undefined : readFallbackRecord();
+				const sharedEngineAdvanced =
+					(engNow !== undefined && !sameEngineRecord(engBeforeRead, engNow)) ||
+					(fallbackNow !== undefined && !sameFallbackRecord(fallbackBeforeRead, fallbackNow));
+				const sharedTheme = engNow?.theme ?? fallbackNow?.theme;
+				const sharedTs = engNow?.ts ?? fallbackNow?.ts ?? 0;
+				const effectiveTheme = sharedEngineAdvanced && sharedTheme ? sharedTheme : ui.theme;
+				if (!isThemeReadCurrent()) {
+					if (
+						myReloadSeq === this.reloadSeq &&
+						readUiSeq === this.uiReadSeq &&
+						readConfirmedEpoch === this.confirmedThemeEpoch &&
+						readSeq === this.themeReadSeq
+					) {
+						// A theme save is still in flight; record the authoritative engine theme for rollback if it fails.
+						this.confirmedTheme = effectiveTheme;
+						this.confirmedUi = { ...this.confirmedUi, theme: effectiveTheme };
+					}
+					this.ui = this.applySnapshotNonTheme(ui, readUiSeq, readConfirmedKeys);
+					return;
+				}
+				let engineSnapshot: UiPrefs = ui;
+				let currentTheme: UiPrefs["theme"] = effectiveTheme;
+				this.applySnapshotNonTheme(engineSnapshot, readUiSeq, readConfirmedKeys);
+				this.confirmedTheme = currentTheme;
+				this.confirmedUi = { ...this.confirmedUi, theme: currentTheme };
+				if (sharedEngineAdvanced && sharedTheme) {
+					this.themeClock = Math.max(this.themeClock, sharedTs);
+					commitThemeClock(sharedTs);
+				}
+				const seenIds = new Set<string>();
+				const replay = await this.replayPendingRunThemes({
+					engineSnapshot,
+					currentTheme,
+					myReloadSeq,
+					readConfirmedEpoch,
+					readSeq,
+					readUiSeq,
+					readConfirmedKeys,
+					seenIds,
+				});
+				engineSnapshot = replay.engineSnapshot;
+				currentTheme = replay.currentTheme;
+				readSeq = replay.readSeq;
+				readUiSeq = replay.readUiSeq;
+				const replayedAny = replay.replayedAny;
+				if (!replay.current) return;
+				this.ui = { ...this.applySnapshotNonTheme(engineSnapshot, readUiSeq, readConfirmedKeys), theme: currentTheme };
+				this.confirmedTheme = currentTheme;
+				this.confirmedUi = { ...this.confirmedUi, theme: currentTheme };
+				this.lastLostWriteTs = 0;
+				const remaining = readPendingRunTheme(currentTheme);
+				if (remaining && !seenIds.has(remaining.id)) {
+					queueMicrotask(() => void this.reload());
+					return;
+				}
+				const cached = readEngineRecord();
+				const rejectedLegacyTs = readRejectedLegacyRunTs(currentTheme);
+				if (!remaining && !sharedEngineAdvanced && !replayedAny && (cached?.theme !== currentTheme || (rejectedLegacyTs > 0 && (cached?.ts ?? 0) <= rejectedLegacyTs))) {
+					const mirrorTs = Math.max(readStartTs, (cached?.ts ?? 0) + 1, rejectedLegacyTs + 1);
+					const saved = await saveEngineTheme(currentTheme, mirrorTs, {
+						expectedEngine: engBeforeRead ?? null,
+						expectedFallback: fallbackBeforeRead ?? null,
+						mirror: true,
+					});
+					if (saved) {
+						this.themeClock = Math.max(this.themeClock, mirrorTs);
+					} else if (isThemeReadCurrent()) {
+						const winEng = readEngineRecord();
+						const winFb = winEng ? undefined : readFallbackRecord();
+						const winTheme = winEng?.theme ?? winFb?.theme;
+						const winTs = winEng?.ts ?? winFb?.ts ?? 0;
+						const winChanged =
+							(winEng !== undefined && !sameEngineRecord(engBeforeRead, winEng)) ||
+							(winFb !== undefined && !sameFallbackRecord(fallbackBeforeRead, winFb));
+						if (winTheme && winChanged) {
+							this.confirmedTheme = winTheme;
+							this.confirmedUi = { ...this.confirmedUi, theme: winTheme };
+							this.themeClock = Math.max(this.themeClock, winTs);
+							commitThemeClock(winTs);
+							this.ui = { ...this.ui, theme: winTheme };
+						}
+					}
+				}
+			})
+			.finally(() => {
+				this.activeUiLoads -= 1;
+				if (this.activeUiLoads === 0 && this.replayAfterUiLoad) {
+					this.replayAfterUiLoad = false;
+					if (this.hasEngineUiBaseline && this.activeThemeWrites.size === 0 && readPendingRunTheme()) {
+						void this.resumePendingRunThemes();
+					}
+				}
+			});
 		const parts = await Promise.allSettled([
-			rpc.call("ui.get", {}).then((ui) => (this.ui = ui)),
+			uiLoad,
 			rpc.call("session.list", { limit: this.sessionLimit }).then((sessions) => (this.sessions = sessions)),
 			rpc.call("site.list", {}).then((sites) => (this.sites = sites)),
 			rpc.call("model.list", {}).then((models) => ((this.models = models.models), (this.defaultModel = models.default))),
@@ -892,13 +1221,137 @@ class Lab {
 		await this.setUi({ theme });
 	}
 
+	private reconcileLostThemeWrite(): void {
+		if (this.activeThemeWrites.size > 0 || this.lastLostWriteTs === 0) return;
+		const lostTs = this.lastLostWriteTs;
+		this.lastLostWriteTs = 0;
+		const winning = readEngineRecord();
+		if (
+			winning &&
+			(winning.ts > lostTs ||
+				(winning.floor ?? 0) > lostTs ||
+				(winning.ts === lostTs && (winning.ack !== undefined || winning.theme !== this.confirmedTheme)))
+		) {
+			this.confirmedTheme = winning.theme;
+			this.confirmedUi = { ...this.confirmedUi, theme: winning.theme };
+			this.themeClock = Math.max(this.themeClock, winning.ts);
+			commitThemeClock(winning.ts);
+			this.ui = { ...this.ui, theme: winning.theme };
+			return;
+		}
+		const fallback = winning ? undefined : readFallbackRecord();
+		if (fallback && (fallback.ts > lostTs || (fallback.ts === lostTs && fallback.ts > 0 && fallback.theme !== this.confirmedTheme))) {
+			this.confirmedTheme = fallback.theme;
+			this.confirmedUi = { ...this.confirmedUi, theme: fallback.theme };
+			this.themeClock = Math.max(this.themeClock, fallback.ts);
+			commitThemeClock(fallback.ts);
+			this.ui = { ...this.ui, theme: fallback.theme };
+		}
+	}
+
 	async setUi(prefs: Partial<UiPrefs>): Promise<void> {
-		const before = this.ui;
-		this.ui = { ...this.ui, ...prefs };
+		const isThemeWrite = prefs.theme !== undefined;
+		const prefKeys = (Object.keys(prefs) as (keyof UiPrefs)[]).filter((key) => key !== "theme" || isThemeWrite);
+		const writeEpochs: Partial<Record<keyof UiPrefs, number>> = {};
+		for (const key of prefKeys) {
+			const next = (this.keyWriteEpoch[key] ?? 0) + 1;
+			this.keyWriteEpoch[key] = next;
+			writeEpochs[key] = next;
+			this.activeKeyWrites[key] = (this.activeKeyWrites[key] ?? 0) + 1;
+		}
+		const writeEpoch = isThemeWrite ? ++this.themeEpoch : undefined;
+		const observedRunId = isThemeWrite ? readPendingRunTheme()?.id : undefined;
+		// Reserve against committed state only so an unconfirmed high-clock in-flight save that later fails
+		// cannot push a subsequent save's timestamp past later run-tab choices.
+		const writeTs = isThemeWrite ? reserveThemeClock(this.themeClock) : undefined;
+		if (writeEpoch !== undefined) this.activeThemeWrites.add(writeEpoch);
+		const optimistic: UiPrefs = { ...this.ui };
+		for (const key of prefKeys) copyPrefKey(optimistic, key, prefs);
+		this.ui = optimistic;
+		const uiSeqBefore = this.uiReadSeq;
 		try {
-			this.ui = await rpc.call("ui.set", prefs);
+			const updated = await rpc.call("ui.set", prefs);
+			const sawNotification = this.uiReadSeq > uiSeqBefore;
+			const nextUi: UiPrefs = { ...this.ui };
+			const nextConfirmed: UiPrefs = { ...this.confirmedUi };
+			for (const key of prefKeys) {
+				this.activeKeyWrites[key] = Math.max(0, (this.activeKeyWrites[key] ?? 1) - 1);
+				if (key === "theme") continue;
+				const ep = writeEpochs[key] ?? 0;
+				if (ep >= (this.confirmedKeyEpoch[key] ?? 0)) {
+					this.confirmedKeyEpoch[key] = ep;
+					if (!sawNotification) copyPrefKey(nextConfirmed, key, updated);
+					if ((this.activeKeyWrites[key] ?? 0) === 0 || ep === this.keyWriteEpoch[key]) {
+						copyPrefKey(nextUi, key, sawNotification ? nextConfirmed : updated);
+					}
+				}
+			}
+			this.confirmedUi = nextConfirmed;
+			if (writeEpoch === undefined) {
+				this.ui = nextUi;
+			} else {
+				this.activeThemeWrites.delete(writeEpoch);
+				this.themeReadSeq += 1;
+				const isNewestConfirmed = writeEpoch >= this.confirmedThemeEpoch;
+				const effectiveTheme = sawNotification ? this.confirmedTheme : updated.theme;
+				if (isNewestConfirmed) {
+					this.confirmedThemeEpoch = writeEpoch;
+					this.confirmedKeyEpoch.theme = writeEpochs.theme ?? writeEpoch;
+					if (!sawNotification) {
+						this.confirmedTheme = updated.theme;
+						this.confirmedUi = { ...this.confirmedUi, theme: updated.theme };
+					}
+				}
+				const hasNewerInFlight = [...this.activeThemeWrites].some((ep) => ep > writeEpoch);
+				if (writeEpoch === this.themeEpoch) {
+					this.ui = { ...nextUi, theme: effectiveTheme };
+				} else if (!hasNewerInFlight && isNewestConfirmed) {
+					this.ui = { ...nextUi, theme: this.confirmedTheme };
+				} else {
+					this.ui = nextUi;
+				}
+				const afterRpcReadSeq = this.themeReadSeq;
+				if (isNewestConfirmed && writeTs !== undefined) {
+					const persistTs = this.themeClock > 0 ? Math.max(writeTs, this.themeClock + 1) : writeTs;
+					const saved = await saveEngineTheme(effectiveTheme, persistTs, { targetRunId: observedRunId });
+					if (saved) {
+						this.themeClock = Math.max(this.themeClock, persistTs);
+						commitThemeClock(persistTs);
+						if (afterRpcReadSeq === this.themeReadSeq && writeEpoch === this.confirmedThemeEpoch) this.lastLostWriteTs = 0;
+					} else if (afterRpcReadSeq === this.themeReadSeq && writeEpoch === this.confirmedThemeEpoch) {
+						this.lastLostWriteTs = Math.max(this.lastLostWriteTs, persistTs);
+					}
+				}
+				if (afterRpcReadSeq === this.themeReadSeq) this.reconcileLostThemeWrite();
+			}
 		} catch (error) {
-			this.ui = before;
+			if (writeEpoch !== undefined) this.activeThemeWrites.delete(writeEpoch);
+			const nextUi: UiPrefs = { ...this.ui };
+			for (const key of prefKeys) {
+				this.activeKeyWrites[key] = Math.max(0, (this.activeKeyWrites[key] ?? 1) - 1);
+				if (key === "theme") continue;
+				if ((this.activeKeyWrites[key] ?? 0) === 0 || writeEpochs[key] === this.keyWriteEpoch[key]) {
+					copyPrefKey(nextUi, key, this.confirmedUi);
+				}
+			}
+			if (writeEpoch === undefined) {
+				this.ui = nextUi;
+			} else {
+				const hasNewerInFlight = [...this.activeThemeWrites].some((ep) => ep > writeEpoch);
+				if (writeEpoch === this.themeEpoch || !hasNewerInFlight) {
+					this.ui = { ...nextUi, theme: this.confirmedTheme };
+				} else {
+					this.ui = nextUi;
+				}
+				this.reconcileLostThemeWrite();
+				if (this.activeThemeWrites.size === 0) {
+					if (this.activeUiLoads > 0) {
+						this.replayAfterUiLoad = true;
+					} else if (this.hasEngineUiBaseline && readPendingRunTheme()) {
+						void this.resumePendingRunThemes();
+					}
+				}
+			}
 			this.say(`Couldn't save that setting: ${(error as Error).message}`);
 		}
 	}
@@ -981,7 +1434,25 @@ class Lab {
 				this.saveLayout();
 			}
 		});
-		rpc.on("ui.updated", (ui) => (this.ui = ui));
+		rpc.on("ui.updated", (ui) => {
+			this.hasEngineUiBaseline = true;
+			this.uiReadSeq += 1;
+			this.themeReadSeq += 1;
+			const nextConfirmed: UiPrefs = { ...ui };
+			const nextUi: UiPrefs = { ...ui };
+			const keys = new Set<keyof UiPrefs>([
+				...(Object.keys(this.ui) as (keyof UiPrefs)[]),
+				...(Object.keys(this.confirmedUi) as (keyof UiPrefs)[]),
+				...(Object.keys(ui) as (keyof UiPrefs)[]),
+			]);
+			for (const key of keys) {
+				if ((this.activeKeyWrites[key] ?? 0) > 0) copyPrefKey(nextUi, key, this.ui);
+			}
+			this.confirmedUi = nextConfirmed;
+			this.confirmedTheme = nextConfirmed.theme;
+			if (this.activeThemeWrites.size === 0) this.lastLostWriteTs = 0;
+			this.ui = nextUi;
+		});
 		// The agent's page in a lab's sandbox browser: its pane opens on the first sign of it.
 		rpc.on("browser.page", (page) => {
 			if (page.sessionId !== this.current) return;

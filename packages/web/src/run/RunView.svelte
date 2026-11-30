@@ -1,28 +1,29 @@
 <script lang="ts">
 	import { onMount, tick } from "svelte";
 	import { z } from "zod";
+	import { applyDocumentTheme, normalizeTheme, readSavedTheme, saveRunTheme, type ThemeChoice } from "../lib/theme.ts";
 	import Artifact from "./Artifact.svelte";
-	import { budgetPath, eventSchema, project, readDeliveryView, readRunSnapshot, runPath, runSchema, type Run, type RunEvent, type View } from "./contract.ts";
+	import { budgetPath, eventSchema, project, readDeliveryView, readRunSnapshot, runPath, runSchema, sameEvent, TERMINAL_STATUSES, type Run, type RunEvent, type View } from "./contract.ts";
 	let { id }: { id: string } = $props();
 	let run = $state<Run>(), view = $state<View>(), error = $state(""), connection = $state("");
 	let action = $state<"messages" | "budget" | "stop" | undefined>(), text = $state(""), minutes = $state<number>();
-	let sending = $state(false), notice = $state(""), theme = $state("system");
+	let sending = $state(false), notice = $state(""), theme = $state<ThemeChoice>("auto");
 	let opened = $state<number>(), loading = $state(true);
-	let steeringForm = $state<HTMLFormElement>(), statusNotice = $state<HTMLParagraphElement>();
+	let controlsBar = $state<HTMLDivElement>(), steeringForm = $state<HTMLFormElement>(), statusNotice = $state<HTMLParagraphElement>(), errorBanner = $state<HTMLParagraphElement>();
 	let steeringTrigger: HTMLButtonElement | undefined;
-	const terminal = $derived(!!run && ["finished", "failed", "stopped"].includes(run.status));
+	const terminal = $derived(!!run && TERMINAL_STATUSES.has(run.status));
 	const time = (s: string) => new Intl.DateTimeFormat(undefined, { dateStyle:"medium", timeStyle:"short" }).format(new Date(s));
-	function applyTheme(value: string) {
+	function applyTheme(value: ThemeChoice) {
 		theme = value;
-		if (value === "system") delete document.documentElement.dataset.theme;
-		else document.documentElement.dataset.theme = value;
+		applyDocumentTheme(value);
 	}
 	function chooseTheme(value: string) {
-		applyTheme(value);
-		try { localStorage.setItem("enrichedlab.run.theme", value); } catch { /* Browser storage may be disabled. */ }
+		const next = normalizeTheme(value);
+		applyTheme(next);
+		void saveRunTheme(next);
 	}
 	onMount(() => {
-		try { applyTheme(localStorage.getItem("enrichedlab.run.theme") ?? "system"); } catch { applyTheme("system"); }
+		applyTheme(readSavedTheme());
 		const request = new AbortController();
 		let stream: EventSource | undefined, entries: RunEvent[] = [];
 		let refreshTimer: ReturnType<typeof setInterval> | undefined, refreshing = false;
@@ -35,55 +36,87 @@
 				entries = snapshot.entries;
 				if (request.signal.aborted) return;
 				run = current; view = snapshot.view;
+				const failRun = (message: string) => {
+					const hadControlFocus = focusInsideSteeringControls();
+					request.abort();
+					stream?.close(); clearInterval(refreshTimer);
+					entries = []; run = undefined; view = undefined;
+					error = message;
+					if (action || hadControlFocus) closeSteering(hadControlFocus);
+				};
 				const refresh = async () => {
-					if (refreshing || request.signal.aborted) return;
+					if (refreshing || request.signal.aborted || error) return;
 					refreshing = true;
+					const observedAtPollStart = entries.length;
 					try {
 						const reply = await fetch(base, options);
+						if (request.signal.aborted || error) return;
 						if ([401,403,404].includes(reply.status)) {
-							stream?.close(); clearInterval(refreshTimer); entries=[]; run=undefined; view=undefined;
-							error="The lab no longer allows this run to be opened."; return;
+							failRun("The lab no longer allows this run to be opened."); return;
 						}
 						if (!reply.ok) return;
 						const latest = runSchema.parse(await reply.json());
-						if (request.signal.aborted) return;
+						if (request.signal.aborted || error) return;
 						if (latest.id !== id) {
-							stream?.close(); clearInterval(refreshTimer); entries=[]; run=undefined; view=undefined;
-							error="The lab returned another run."; return;
+							failRun("The lab returned another run."); return;
 						}
-						if (["finished","failed","stopped"].includes(latest.status) && !terminal) {
+						const needsTerminalVerify = TERMINAL_STATUSES.has(latest.status) &&
+							(!terminal || (latest.events !== undefined && latest.events !== entries.length));
+						if (needsTerminalVerify) {
 							try {
-								const completed = await readDeliveryView(latest, options);
+								const completed = await readDeliveryView(latest, options, fetch, [...entries]);
 								if (request.signal.aborted) return;
+								if (completed.entries.length < entries.length || entries.some((e, i) => !sameEvent(e, completed.entries[i]!))) {
+									throw Error("The run log changed an earlier recorded event.");
+								}
+								const hadControlFocus = focusInsideSteeringControls();
 								entries = completed.entries; run = latest; view = completed.view;
-								stream?.close(); connection = ""; action = undefined;
+								stream?.close(); connection = "";
+								notice = `Run ${latest.status}.`;
+								if (action || hadControlFocus) closeSteering(hadControlFocus);
 							} catch {
 								if (request.signal.aborted) return;
-								stream?.close(); clearInterval(refreshTimer);
-								entries = []; run = undefined; view = undefined; action = undefined;
-								error = "The final delivery log could not be verified. Reload the run to check again.";
+								failRun("The final delivery log could not be verified. Reload the run to check again.");
 							}
 							return;
 						}
+						if (latest.events !== undefined && latest.events < observedAtPollStart) {
+							failRun("The run log changed unexpectedly. Reload to read it again.");
+							return;
+						}
 						run = latest; view = project(latest, entries);
-						if (["finished","failed","stopped"].includes(latest.status)) action = undefined;
+						if (TERMINAL_STATUSES.has(latest.status)) {
+							const hadControlFocus = focusInsideSteeringControls();
+							if (action || hadControlFocus) {
+								notice ||= `Run ${latest.status}.`;
+								closeSteering(hadControlFocus);
+							}
+						}
 					} catch { /* The event stream still retries on a temporary network failure. */ }
 					finally { refreshing = false; }
 				};
 				refreshTimer = setInterval(() => void refresh(), 30000);
-				if (["finished","failed","stopped"].includes(current.status)) return;
+				if (TERMINAL_STATUSES.has(current.status)) return;
 				stream = new EventSource(base+"/events");
 				stream.onopen = () => { connection = ""; void refresh(); };
 				stream.onerror = () => { connection = "Reconnecting to the run…"; };
 				stream.onmessage = m => {
+					if (m.origin !== location.origin) {
+						failRun("The run stream moved to an unexpected origin. Reload to read it again.");
+						return;
+					}
 					try {
 						const event = eventSchema.parse(JSON.parse(m.data));
-						if (event.seq <= entries.length) return;
+						if (event.seq <= entries.length) {
+							const existing = entries[event.seq - 1];
+							if (!existing || !sameEvent(existing, event)) throw Error();
+							return;
+						}
 						if (event.seq !== entries.length+1 || entries.length >= 20000) throw Error();
 						entries.push(event);
 						view = project(run ?? current, entries);
 						notice = "";
-					} catch { stream?.close(); error = "The run log changed unexpectedly. Reload to read it again."; }
+					} catch { failRun("The run log changed unexpectedly. Reload to read it again."); }
 				};
 			} catch (e) {
 				if (!request.signal.aborted) error = e instanceof z.ZodError ? "The lab returned an unreadable run record." : e instanceof Error ? e.message : "Could not open the run.";
@@ -92,14 +125,21 @@
 		void load();
 		return () => { request.abort(); clearInterval(refreshTimer); stream?.close(); };
 	});
-	function closeSteering() {
+	function focusInsideSteeringControls(): boolean {
+		const active = document.activeElement;
+		return active instanceof Node && (Boolean(controlsBar?.contains(active)) || Boolean(steeringForm?.contains(active)));
+	}
+	function closeSteering(forceFocus = true) {
+		const hadFocus = forceFocus || document.activeElement === steeringTrigger || focusInsideSteeringControls();
 		const trigger = steeringTrigger;
 		steeringTrigger = undefined;
 		action = undefined;
+		if (!hadFocus) return;
 		void tick().then(() => {
 			if (action) return;
 			if (trigger?.isConnected && !trigger.disabled) trigger.focus();
-			else statusNotice?.focus();
+			else if (statusNotice?.isConnected) statusNotice.focus();
+			else errorBanner?.focus();
 		});
 	}
 	async function select(next: NonNullable<typeof action>, trigger: HTMLButtonElement) {
@@ -137,20 +177,24 @@
 		try {
 			const response = await fetch(path,{ method:"POST", credentials:"same-origin", redirect:"error",
 				headers:{"Content-Type":"application/json"}, body:JSON.stringify(body) });
+			if (!run || terminal || error) return;
 			if (!response.ok) throw Error();
 			notice = "Request received. The run log records the change.";
 			text = "";
-			closeSteering();
-		} catch { notice = "The change could not be confirmed. Check the event history before retrying."; }
+			closeSteering(false);
+		} catch {
+			if (!run || terminal || error) return;
+			notice = "The change could not be confirmed. Check the event history before retrying.";
+		}
 		finally { sending = false; }
 	}
 </script>
 <svelte:window onkeydown={handleEscape} />
-<svelte:head><title>{run?.title ?? "Research run"} · EnrichedLab</title></svelte:head>
+<svelte:head><title>{run?.title || "Research run"} · EnrichedLab</title></svelte:head>
 <main class="run-page">
 	<header><a href="/runs">Research runs</a><label>Appearance <select value={theme} onchange={e => chooseTheme(e.currentTarget.value)}>
-		<option value="system">System</option><option value="light">Light</option><option value="dark">Dark</option></select></label></header>
-	{#if error}<p role="alert">{error}</p><button onclick={() => location.reload()}>Reload run</button>
+		<option value="auto">System</option><option value="light">Light</option><option value="dark">Dark</option></select></label></header>
+	{#if error}<p bind:this={errorBanner} role="alert" tabindex="-1">{error}</p><button onclick={() => location.reload()}>Reload run</button>
 	{:else if loading}<p role="status">Opening run…</p>
 	{:else if run && view}
 	<article>
@@ -158,7 +202,7 @@
 		<h1>{view.objective}</h1>
 		{#if view.step}<section class="open-step"><h2>Open step</h2><p>{view.step}</p></section>{/if}
 		{#if !terminal}
-			<div class="controls" aria-label="Run controls">
+			<div class="controls" aria-label="Run controls" bind:this={controlsBar}>
 				{#if run["x-steering"]?.messages}<button disabled={view.stopping || sending} aria-expanded={action==="messages"} onclick={e => select("messages", e.currentTarget)}>Add direction</button>{/if}
 				{#if budgetPath(run)}<button disabled={view.stopping || sending} aria-expanded={action==="budget"} onclick={e => select("budget", e.currentTarget)}>Change budget{view.minutes ? " · "+view.minutes+" min" : ""}</button>{/if}
 				{#if run["x-steering"]?.stop}<button disabled={view.stopping || sending} aria-expanded={action==="stop"} onclick={e => select("stop", e.currentTarget)}>Stop run</button>{/if}
@@ -167,8 +211,8 @@
 				{#if action==="messages"}<label>Direction for the next step<textarea bind:value={text} required maxlength="2000" rows="3"></textarea></label>
 				{:else if action==="budget"}<label>Run budget in minutes<input bind:value={minutes} type="number" min="1" step="1" required /></label>
 				{:else}<p>Request a stop at the next safe boundary? Delivered versions will remain available.</p>{/if}
-				<div class="controls"><button class="primary" disabled={sending}>{action==="messages"?"Send direction": action==="budget"?"Save budget":"Request stop"}</button>
-				<button type="button" disabled={sending} onclick={closeSteering}>Cancel</button></div>
+				<div class="controls"><button class="primary" aria-busy={sending}>{action==="messages"?"Send direction": action==="budget"?"Save budget":"Request stop"}</button>
+				<button type="button" onclick={() => { if (!sending) closeSteering(true); }}>Cancel</button></div>
 			</form>{/if}
 		{/if}
 		<p class="notice" role="status" tabindex="-1" bind:this={statusNotice}>{notice || connection}</p>
@@ -182,7 +226,7 @@
 				<div id={"version-"+version.n} hidden={opened!==version.n}>
 					{#if opened===version.n}
 						{#if version.note}<p>{version.note}</p>{/if}
-						{#each version.artifacts as item (item.uri+item.sha256)}<Artifact {item} />{/each}
+						{#each version.artifacts as item, index (`${index}:${item.name}:${item.uri}:${item.sha256}`)}<Artifact {item} />{/each}
 						<details><summary>Verification receipt</summary><code>{version.receipt}</code></details>
 					{/if}
 				</div>
